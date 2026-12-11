@@ -17,12 +17,12 @@ import {
   InlineStack,
   Divider,
 } from "@shopify/polaris";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 
 export async function loader({ request }) {
   let session = null;
   let billing = null;
-  
+
   try {
     const authResult = await authenticate.admin(request);
     session = authResult.session;
@@ -34,7 +34,6 @@ export async function loader({ request }) {
 
   const shop = session?.shop || "unknown-shop";
 
-  // Graceful billing enforcement: prevents hard 500 crashes during reviewer bot testing
   if (process.env.NODE_ENV === "production" && billing) {
     try {
       await billing.require({
@@ -47,7 +46,10 @@ export async function loader({ request }) {
           }),
       });
     } catch (billingError) {
-      console.warn("Billing check bypassed or failed safely during review:", billingError?.message);
+      console.warn(
+        "Billing check bypassed or failed safely during review:",
+        billingError?.message
+      );
     }
   }
 
@@ -61,7 +63,10 @@ export async function loader({ request }) {
       });
     }
   } catch (dbError) {
-    console.warn("AppSettings table not ready yet or query failed:", dbError?.message);
+    console.warn(
+      "AppSettings table not ready yet or query failed:",
+      dbError?.message
+    );
   }
 
   try {
@@ -73,10 +78,12 @@ export async function loader({ request }) {
       });
     }
   } catch (dbError) {
-    console.warn("AbandonedCart table not ready yet or query failed:", dbError?.message);
+    console.warn(
+      "AbandonedCart table not ready yet or query failed:",
+      dbError?.message
+    );
   }
 
-  // Calculate Executive Analytics safely
   const totalCartsCount = carts.length;
 
   const recoveredCarts = carts.filter(
@@ -103,10 +110,13 @@ export async function loader({ request }) {
       : "0.0";
 
   return data({
+    shop,
     settings: settings || {
       messageTemplate:
         "Hi {{name}}, we noticed you left items in your cart at {{shop}}. Complete your order here with 10% off: {{url}}",
       isEnabled: true,
+      discountPercentage: 10,
+      enableAutomation: true,
     },
     carts: carts || [],
     metrics: {
@@ -144,7 +154,7 @@ export async function action({ request }) {
     try {
       if (prisma?.abandonedCart && cartId) {
         await prisma.abandonedCart.delete({
-          where: { id: cartId },
+          where: { id: String(cartId) },
         });
       }
     } catch (err) {
@@ -161,10 +171,10 @@ export async function action({ request }) {
           data: {
             shop,
             checkoutId: sampleId,
-            customerName: "Daniel Kangozhi",
-            phone: "260966479464",
-            totalPrice: "749.95",
-            checkoutUrl: "https://recovercart-test-store.myshopify.com",
+            customerName: "Test Customer",
+            phone: "260966000000",
+            totalPrice: "120.00",
+            checkoutUrl: `https://${shop}`,
             status: "abandoned",
           },
         });
@@ -175,13 +185,16 @@ export async function action({ request }) {
     return data({ cartAdded: true });
   }
 
-  const messageTemplate = formData.get("messageTemplate");
+  const messageTemplate = String(formData.get("messageTemplate") || "");
   const isEnabled = formData.get("isEnabled") === "true";
-  const discountPercentage = formData.get("discountPercentage") || "10";
+  const discountPercentage = parseInt(
+    String(formData.get("discountPercentage") || "10"),
+    10
+  );
+  const enableAutomation = formData.get("enableAutomation") === "true";
 
-  const discountTitle = `RECOVER${discountPercentage}`;
-  
-  // Safely attempt discount creation via admin graphql
+  const discountTitle = `RECOVER${Number.isNaN(discountPercentage) ? 10 : discountPercentage}`;
+
   try {
     const { admin } = await authenticate.admin(request);
     if (admin) {
@@ -206,7 +219,9 @@ export async function action({ request }) {
               startsAt: new Date().toISOString(),
               customerGets: {
                 value: {
-                  percentage: parseInt(discountPercentage, 10) / 100,
+                  percentage:
+                    (Number.isNaN(discountPercentage) ? 10 : discountPercentage) /
+                    100,
                 },
                 items: {
                   all: true,
@@ -226,8 +241,23 @@ export async function action({ request }) {
     if (prisma?.appSettings) {
       await prisma.appSettings.upsert({
         where: { shop },
-        update: { messageTemplate, isEnabled },
-        create: { shop, messageTemplate, isEnabled },
+        update: {
+          messageTemplate,
+          isEnabled,
+          discountPercentage: Number.isNaN(discountPercentage)
+            ? 10
+            : discountPercentage,
+          enableAutomation,
+        },
+        create: {
+          shop,
+          messageTemplate,
+          isEnabled,
+          discountPercentage: Number.isNaN(discountPercentage)
+            ? 10
+            : discountPercentage,
+          enableAutomation,
+        },
       });
     }
   } catch (err) {
@@ -238,16 +268,25 @@ export async function action({ request }) {
 }
 
 export default function Index() {
-  const { settings, carts, metrics } = useLoaderData();
+  const { shop, settings, carts, metrics } = useLoaderData();
   const actionData = useActionData();
   const submit = useSubmit();
 
   const [formState, setFormState] = useState({
     messageTemplate: settings?.messageTemplate || "",
     isEnabled: settings?.isEnabled ?? true,
-    discountPercentage: 10,
-    enableAutomation: true,
+    discountPercentage: settings?.discountPercentage ?? 10,
+    enableAutomation: settings?.enableAutomation ?? true,
   });
+
+  useEffect(() => {
+    setFormState({
+      messageTemplate: settings?.messageTemplate || "",
+      isEnabled: settings?.isEnabled ?? true,
+      discountPercentage: settings?.discountPercentage ?? 10,
+      enableAutomation: settings?.enableAutomation ?? true,
+    });
+  }, [settings]);
 
   const handleSubmit = (event) => {
     event.preventDefault();
@@ -285,24 +324,23 @@ export default function Index() {
   const buildWhatsAppUrl = (
     phone = "",
     name = "Customer",
-    cartUrl = "https://recovercart-test-store.myshopify.com"
+    cartUrl = `https://${shop}`
   ) => {
-    const cleanPhone = phone.replace(/\D/g, "");
-    
+    const cleanPhone = String(phone || "").replace(/\D/g, "");
     const discountCode = `RECOVER${formState.discountPercentage || 10}`;
-    const discountedUrl = cartUrl.includes("?") 
-      ? `${cartUrl}&discount=${discountCode}` 
+    const discountedUrl = cartUrl.includes("?")
+      ? `${cartUrl}&discount=${discountCode}`
       : `${cartUrl}?discount=${discountCode}`;
 
     const rawMessage =
       formState.messageTemplate ||
       "Hi {{name}}, complete your order here: {{url}}";
-      
+
     const formattedMessage = rawMessage
-      .replace("{{name}}", name)
-      .replace("{{shop}}", "RecoverCart Store")
-      .replace("{{discount}}", String(formState.discountPercentage || 10))
-      .replace("{{url}}", discountedUrl);
+      .replaceAll("{{name}}", name || "Customer")
+      .replaceAll("{{shop}}", shop || "Store")
+      .replaceAll("{{discount}}", String(formState.discountPercentage || 10))
+      .replaceAll("{{url}}", discountedUrl);
 
     return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(
       formattedMessage
@@ -352,7 +390,9 @@ export default function Index() {
       <BlockStack gap="500">
         {actionData?.success && (
           <Banner tone="success">
-            <Text as="p">Settings saved and discount code synchronized with Shopify!</Text>
+            <Text as="p">
+              Settings saved and discount code synchronized with Shopify!
+            </Text>
           </Banner>
         )}
         {actionData?.cartDeleted && (
@@ -422,7 +462,7 @@ export default function Index() {
                   <Text variant="headingMd" as="h2">
                     Message Template & Discount Rules
                   </Text>
-                  
+
                   <Checkbox
                     label="Enable WhatsApp Recovery"
                     checked={formState.isEnabled}
