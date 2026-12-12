@@ -36,23 +36,19 @@ model AbandonedCart {
   phone          String
   totalPrice     String
   checkoutUrl    String
-  status         String    @default("PENDING") // PENDING, SENT, RECOVERED
+  status         String    @default("PENDING")
   createdAt      DateTime  @default(now())
-
-  // --- NEW FIELDS FOR ANALYTICS & SEQUENCES (SAFE ADDITIONS) ---
-  recoveredAt    DateTime? // Tracks exact conversion time
-  recoverySource String?   @default("MANUAL") // MANUAL or AUTOMATED
-  reminderCount  Int?      @default(0) // Tracks follow-up count
+  recoveredAt    DateTime?
+  recoverySource String?   @default("MANUAL")
+  reminderCount  Int?      @default(0)
 }
 
 model AppSettings {
-  shop               String  @id
+  shop               String   @id
   whatsappToken      String?
   phoneNumberId      String?
-  messageTemplate    String  @default("Hi {{name}}, we noticed you left some great items in your cart at {{shop}}. Complete your order here: {{url}}")
-  isEnabled          Boolean @default(true)
-
-  // --- NEW SETTINGS FOR DISCOUNTS & AUTOMATION (SAFE ADDITIONS) ---
-  discountPercentage Int?     @default(10) // Default discount code %
-  enableAutomation   Boolean? @default(false) // Toggle multi-step reminders
+  messageTemplate    String   @default("Hi {{name}}, we noticed you left some great items in your cart at {{shop}}. Complete your order here: {{url}}")
+  isEnabled          Boolean  @default(true)
+  discountPercentage Int?     @default(10)
+  enableAutomation   Boolean? @default(false)
 }
