@@ -22,13 +22,20 @@ import { useState, useEffect } from "react";
 const RECOVERY_DISCOUNT_CODE = "RECOVERCART";
 
 const FIND_DISCOUNT_BY_CODE_QUERY = `#graphql
-  query FindDiscountByCode($code: String!) {
-    codeDiscountNodeByCode(code: $code) {
-      id
-      codeDiscount {
-        ... on DiscountCodeBasic {
-          title
-          startsAt
+  query FindDiscountByCode($query: String!) {
+    codeDiscountNodes(first: 10, query: $query) {
+      nodes {
+        id
+        codeDiscount {
+          ... on DiscountCodeBasic {
+            title
+            startsAt
+            codes(first: 5) {
+              nodes {
+                code
+              }
+            }
+          }
         }
       }
     }
@@ -86,19 +93,44 @@ function buildBasicDiscountInput(discountPercentage, startsAtIso) {
   };
 }
 
+function formatShopifyError(err) {
+  if (!err) return "Unknown Shopify GraphQL error.";
+  const status = err?.status || err?.networkStatusCode || err?.body?.networkStatusCode;
+  const graphqlErrors =
+    err?.body?.errors || err?.response?.errors || err?.graphQLErrors;
+
+  if (Array.isArray(graphqlErrors) && graphqlErrors.length > 0) {
+    const msgs = graphqlErrors.map((e) => e?.message).filter(Boolean).join("; ");
+    return status ? `HTTP ${status}: ${msgs}` : msgs;
+  }
+
+  if (status) {
+    return `HTTP ${status} (${err?.message || "Forbidden or missing scope/token"})`;
+  }
+
+  return err?.message || String(err);
+}
+
+async function runAdminGraphql(admin, query, variables) {
+  const response = await admin.graphql(query, { variables });
+  if (response && typeof response.json === "function") {
+    return await response.json();
+  }
+  return response;
+}
+
 async function syncRecoveryDiscountWithShopify(admin, discountPercentage) {
-  if (!admin) {
+  if (!admin || typeof admin.graphql !== "function") {
     return {
       ok: false,
-      error: "Admin GraphQL client is unavailable. Re-open the app to refresh permissions.",
+      error: "Admin GraphQL client is unavailable. Re-open the app from Shopify Admin.",
     };
   }
 
   try {
-    const lookupResponse = await admin.graphql(FIND_DISCOUNT_BY_CODE_QUERY, {
-      variables: { code: RECOVERY_DISCOUNT_CODE },
+    const lookupJson = await runAdminGraphql(admin, FIND_DISCOUNT_BY_CODE_QUERY, {
+      query: `code:${RECOVERY_DISCOUNT_CODE}`,
     });
-    const lookupJson = await lookupResponse.json();
 
     if (lookupJson?.errors?.length) {
       return {
@@ -107,22 +139,25 @@ async function syncRecoveryDiscountWithShopify(admin, discountPercentage) {
       };
     }
 
-    const existingNode = lookupJson?.data?.codeDiscountNodeByCode;
+    const nodes = lookupJson?.data?.codeDiscountNodes?.nodes || [];
+    const existingNode = nodes.find((node) => {
+      const codes = node?.codeDiscount?.codes?.nodes || [];
+      return codes.some(
+        (c) => String(c?.code || "").toUpperCase() === RECOVERY_DISCOUNT_CODE
+      );
+    });
 
     if (existingNode?.id) {
       const existingStartsAt =
         existingNode.codeDiscount?.startsAt || new Date().toISOString();
 
-      const updateResponse = await admin.graphql(UPDATE_DISCOUNT_MUTATION, {
-        variables: {
-          id: existingNode.id,
-          basicCodeDiscount: buildBasicDiscountInput(
-            discountPercentage,
-            existingStartsAt
-          ),
-        },
+      const updateJson = await runAdminGraphql(admin, UPDATE_DISCOUNT_MUTATION, {
+        id: existingNode.id,
+        basicCodeDiscount: buildBasicDiscountInput(
+          discountPercentage,
+          existingStartsAt
+        ),
       });
-      const updateJson = await updateResponse.json();
 
       if (updateJson?.errors?.length) {
         return {
@@ -143,15 +178,12 @@ async function syncRecoveryDiscountWithShopify(admin, discountPercentage) {
       return { ok: true, action: "updated" };
     }
 
-    const createResponse = await admin.graphql(CREATE_DISCOUNT_MUTATION, {
-      variables: {
-        basicCodeDiscount: buildBasicDiscountInput(
-          discountPercentage,
-          new Date().toISOString()
-        ),
-      },
+    const createJson = await runAdminGraphql(admin, CREATE_DISCOUNT_MUTATION, {
+      basicCodeDiscount: buildBasicDiscountInput(
+        discountPercentage,
+        new Date().toISOString()
+      ),
     });
-    const createJson = await createResponse.json();
 
     if (createJson?.errors?.length) {
       return {
@@ -180,7 +212,7 @@ async function syncRecoveryDiscountWithShopify(admin, discountPercentage) {
   } catch (err) {
     return {
       ok: false,
-      error: err?.message || "Failed to synchronize discount code with Shopify.",
+      error: formatShopifyError(err),
     };
   }
 }
