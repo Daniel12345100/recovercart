@@ -19,6 +19,172 @@ import {
 } from "@shopify/polaris";
 import { useState, useEffect } from "react";
 
+const RECOVERY_DISCOUNT_CODE = "RECOVERCART";
+
+const FIND_DISCOUNT_BY_CODE_QUERY = `#graphql
+  query FindDiscountByCode($code: String!) {
+    codeDiscountNodeByCode(code: $code) {
+      id
+      codeDiscount {
+        ... on DiscountCodeBasic {
+          title
+          startsAt
+        }
+      }
+    }
+  }
+`;
+
+const CREATE_DISCOUNT_MUTATION = `#graphql
+  mutation CreateRecoveryDiscount($basicCodeDiscount: DiscountCodeBasicInput!) {
+    discountCodeBasicCreate(basicCodeDiscount: $basicCodeDiscount) {
+      codeDiscountNode {
+        id
+      }
+      userErrors {
+        field
+        code
+        message
+      }
+    }
+  }
+`;
+
+const UPDATE_DISCOUNT_MUTATION = `#graphql
+  mutation UpdateRecoveryDiscount($id: ID!, $basicCodeDiscount: DiscountCodeBasicInput!) {
+    discountCodeBasicUpdate(id: $id, basicCodeDiscount: $basicCodeDiscount) {
+      codeDiscountNode {
+        id
+      }
+      userErrors {
+        field
+        code
+        message
+      }
+    }
+  }
+`;
+
+function buildBasicDiscountInput(discountPercentage, startsAtIso) {
+  const safePercentage = Number.isFinite(discountPercentage)
+    ? Math.min(100, Math.max(1, discountPercentage))
+    : 10;
+
+  return {
+    title: `${RECOVERY_DISCOUNT_CODE} (${safePercentage}% Off)`,
+    code: RECOVERY_DISCOUNT_CODE,
+    startsAt: startsAtIso || new Date().toISOString(),
+    customerGets: {
+      value: {
+        percentage: safePercentage / 100,
+      },
+      items: {
+        all: true,
+      },
+    },
+    appliesOncePerCustomer: true,
+  };
+}
+
+async function syncRecoveryDiscountWithShopify(admin, discountPercentage) {
+  if (!admin) {
+    return {
+      ok: false,
+      error: "Admin GraphQL client is unavailable. Re-open the app to refresh permissions.",
+    };
+  }
+
+  try {
+    const lookupResponse = await admin.graphql(FIND_DISCOUNT_BY_CODE_QUERY, {
+      variables: { code: RECOVERY_DISCOUNT_CODE },
+    });
+    const lookupJson = await lookupResponse.json();
+
+    if (lookupJson?.errors?.length) {
+      return {
+        ok: false,
+        error: lookupJson.errors.map((e) => e.message).join("; "),
+      };
+    }
+
+    const existingNode = lookupJson?.data?.codeDiscountNodeByCode;
+
+    if (existingNode?.id) {
+      const existingStartsAt =
+        existingNode.codeDiscount?.startsAt || new Date().toISOString();
+
+      const updateResponse = await admin.graphql(UPDATE_DISCOUNT_MUTATION, {
+        variables: {
+          id: existingNode.id,
+          basicCodeDiscount: buildBasicDiscountInput(
+            discountPercentage,
+            existingStartsAt
+          ),
+        },
+      });
+      const updateJson = await updateResponse.json();
+
+      if (updateJson?.errors?.length) {
+        return {
+          ok: false,
+          error: updateJson.errors.map((e) => e.message).join("; "),
+        };
+      }
+
+      const updateUserErrors =
+        updateJson?.data?.discountCodeBasicUpdate?.userErrors || [];
+      if (updateUserErrors.length > 0) {
+        return {
+          ok: false,
+          error: updateUserErrors.map((e) => e.message).join("; "),
+        };
+      }
+
+      return { ok: true, action: "updated" };
+    }
+
+    const createResponse = await admin.graphql(CREATE_DISCOUNT_MUTATION, {
+      variables: {
+        basicCodeDiscount: buildBasicDiscountInput(
+          discountPercentage,
+          new Date().toISOString()
+        ),
+      },
+    });
+    const createJson = await createResponse.json();
+
+    if (createJson?.errors?.length) {
+      return {
+        ok: false,
+        error: createJson.errors.map((e) => e.message).join("; "),
+      };
+    }
+
+    const createUserErrors =
+      createJson?.data?.discountCodeBasicCreate?.userErrors || [];
+    if (createUserErrors.length > 0) {
+      return {
+        ok: false,
+        error: createUserErrors.map((e) => e.message).join("; "),
+      };
+    }
+
+    if (!createJson?.data?.discountCodeBasicCreate?.codeDiscountNode?.id) {
+      return {
+        ok: false,
+        error: "Shopify did not return a created discount code record.",
+      };
+    }
+
+    return { ok: true, action: "created" };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.message || "Failed to synchronize discount code with Shopify.",
+    };
+  }
+}
+
 export async function loader({ request }) {
   let session = null;
   let billing = null;
@@ -137,9 +303,12 @@ export async function loader({ request }) {
 
 export async function action({ request }) {
   let session = null;
+  let admin = null;
+
   try {
     const authResult = await authenticate.admin(request);
     session = authResult.session;
+    admin = authResult.admin;
   } catch (authError) {
     console.error("Authentication error in action:", authError?.message);
     return data({ error: "Unauthorized" }, { status: 401 });
@@ -187,54 +356,26 @@ export async function action({ request }) {
 
   const messageTemplate = String(formData.get("messageTemplate") || "");
   const isEnabled = formData.get("isEnabled") === "true";
-  const discountPercentage = parseInt(
+  const parsedPercentage = parseInt(
     String(formData.get("discountPercentage") || "10"),
     10
   );
+  const discountPercentage = Number.isNaN(parsedPercentage)
+    ? 10
+    : Math.min(100, Math.max(1, parsedPercentage));
   const enableAutomation = formData.get("enableAutomation") === "true";
 
-  const discountTitle = `RECOVER${Number.isNaN(discountPercentage) ? 10 : discountPercentage}`;
+  const discountSync = await syncRecoveryDiscountWithShopify(
+    admin,
+    discountPercentage
+  );
 
-  try {
-    const { admin } = await authenticate.admin(request);
-    if (admin) {
-      await admin.graphql(
-        `#graphql
-        mutation discountCodeBasicCreate($basicCodeDiscount: DiscountCodeBasicInput!) {
-          discountCodeBasicCreate(basicCodeDiscount: $basicCodeDiscount) {
-            codeDiscountNode {
-              id
-            }
-            userErrors {
-              field
-              message
-            }
-          }
-        }`,
-        {
-          variables: {
-            basicCodeDiscount: {
-              title: discountTitle,
-              code: discountTitle,
-              startsAt: new Date().toISOString(),
-              customerGets: {
-                value: {
-                  percentage:
-                    (Number.isNaN(discountPercentage) ? 10 : discountPercentage) /
-                    100,
-                },
-                items: {
-                  all: true,
-                },
-              },
-              appliesOncePerCustomer: true,
-            },
-          },
-        }
-      );
-    }
-  } catch (error) {
-    console.log("Discount creation notice:", error?.message);
+  if (!discountSync.ok) {
+    console.error("Discount sync failed:", discountSync.error);
+    return data({
+      success: false,
+      discountError: discountSync.error,
+    });
   }
 
   try {
@@ -244,27 +385,31 @@ export async function action({ request }) {
         update: {
           messageTemplate,
           isEnabled,
-          discountPercentage: Number.isNaN(discountPercentage)
-            ? 10
-            : discountPercentage,
+          discountPercentage,
           enableAutomation,
         },
         create: {
           shop,
           messageTemplate,
           isEnabled,
-          discountPercentage: Number.isNaN(discountPercentage)
-            ? 10
-            : discountPercentage,
+          discountPercentage,
           enableAutomation,
         },
       });
     }
   } catch (err) {
     console.error("Failed to update app settings:", err?.message);
+    return data({
+      success: false,
+      discountError:
+        "Discount code synced with Shopify, but saving app settings to the database failed.",
+    });
   }
 
-  return data({ success: true });
+  return data({
+    success: true,
+    discountAction: discountSync.action,
+  });
 }
 
 export default function Index() {
@@ -327,10 +472,9 @@ export default function Index() {
     cartUrl = `https://${shop}`
   ) => {
     const cleanPhone = String(phone || "").replace(/\D/g, "");
-    const discountCode = `RECOVER${formState.discountPercentage || 10}`;
     const discountedUrl = cartUrl.includes("?")
-      ? `${cartUrl}&discount=${discountCode}`
-      : `${cartUrl}?discount=${discountCode}`;
+      ? `${cartUrl}&discount=${RECOVERY_DISCOUNT_CODE}`
+      : `${cartUrl}?discount=${RECOVERY_DISCOUNT_CODE}`;
 
     const rawMessage =
       formState.messageTemplate ||
@@ -391,7 +535,19 @@ export default function Index() {
         {actionData?.success && (
           <Banner tone="success">
             <Text as="p">
-              Settings saved and discount code synchronized with Shopify!
+              Settings saved and {RECOVERY_DISCOUNT_CODE} discount code{" "}
+              {actionData.discountAction === "updated"
+                ? "updated"
+                : "created"}{" "}
+              in Shopify!
+            </Text>
+          </Banner>
+        )}
+        {actionData?.discountError && (
+          <Banner tone="critical">
+            <Text as="p">
+              Could not synchronize discount code with Shopify:{" "}
+              {actionData.discountError}
             </Text>
           </Banner>
         )}
