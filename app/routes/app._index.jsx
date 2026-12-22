@@ -93,8 +93,12 @@ function buildBasicDiscountInput(discountPercentage, startsAtIso) {
   };
 }
 
-async function formatShopifyError(err) {
+async function formatShopifyError(err, session) {
   if (!err) return "Unknown Shopify GraphQL error.";
+
+  const sessionInfo = session
+    ? ` [session: online=${session.isOnline}, scope=${session.scope || "none"}, expires=${session.expires || "n/a"}]`
+    : "";
 
   if (err instanceof Response) {
     let bodyText = "";
@@ -105,35 +109,51 @@ async function formatShopifyError(err) {
     }
     const scopesHeader = err.headers?.get("x-accepted-oauth-scopes") || "";
     const grantedHeader = err.headers?.get("x-oauth-scopes") || "";
-    console.error("Shopify Response 403/error:", {
+    console.error("Shopify Response error:", {
       status: err.status,
       scopesHeader,
       grantedHeader,
       bodyText,
+      sessionScope: session?.scope,
+      isOnline: session?.isOnline,
     });
     return `HTTP ${err.status}${scopesHeader ? ` (needs: ${scopesHeader})` : ""}${
       grantedHeader ? ` (granted: ${grantedHeader})` : ""
-    }${bodyText ? ` — ${bodyText.slice(0, 300)}` : ""}`;
+    }${bodyText ? ` — ${bodyText.slice(0, 300)}` : ""}${sessionInfo}`;
   }
 
   const status =
-    err?.status || err?.networkStatusCode || err?.body?.networkStatusCode;
-  const graphqlErrors =
-    err?.body?.errors || err?.response?.errors || err?.graphQLErrors;
+    err?.status ||
+    err?.response?.status ||
+    err?.body?.networkStatusCode ||
+    err?.networkStatusCode;
 
-  if (Array.isArray(graphqlErrors) && graphqlErrors.length > 0) {
-    const msgs = graphqlErrors
-      .map((e) => e?.message)
+  const bodyErrors =
+    err?.body?.errors || err?.response?.body?.errors || err?.graphQLErrors;
+
+  console.error("Shopify GraphQL exception:", {
+    name: err?.name,
+    message: err?.message,
+    status,
+    body: err?.body,
+    response: err?.response,
+    sessionScope: session?.scope,
+    isOnline: session?.isOnline,
+  });
+
+  if (Array.isArray(bodyErrors) && bodyErrors.length > 0) {
+    const msgs = bodyErrors
+      .map((e) => e?.message || JSON.stringify(e))
       .filter(Boolean)
       .join("; ");
-    return status ? `HTTP ${status}: ${msgs}` : msgs;
+    return `${status ? `HTTP ${status}: ` : ""}${msgs}${sessionInfo}`;
   }
 
-  if (status) {
-    return `HTTP ${status} (${err?.message || "Forbidden or missing scope/token"})`;
+  if (bodyErrors && typeof bodyErrors === "object") {
+    return `${status ? `HTTP ${status}: ` : ""}${JSON.stringify(bodyErrors).slice(0, 300)}${sessionInfo}`;
   }
 
-  return err?.message || String(err);
+  return `${status ? `HTTP ${status}: ` : ""}${err?.message || String(err)}${sessionInfo}`;
 }
 
 async function runAdminGraphql(admin, query, variables) {
@@ -147,7 +167,7 @@ async function runAdminGraphql(admin, query, variables) {
   return response;
 }
 
-async function syncRecoveryDiscountWithShopify(admin, discountPercentage) {
+async function syncRecoveryDiscountWithShopify(admin, session, discountPercentage) {
   if (!admin || typeof admin.graphql !== "function") {
     return {
       ok: false,
@@ -241,44 +261,14 @@ async function syncRecoveryDiscountWithShopify(admin, discountPercentage) {
   } catch (err) {
     return {
       ok: false,
-      error: await formatShopifyError(err),
+      error: await formatShopifyError(err, session),
     };
   }
 }
 
 export async function loader({ request }) {
-  let session = null;
-  let billing = null;
-
-  try {
-    const authResult = await authenticate.admin(request);
-    session = authResult.session;
-    billing = authResult.billing;
-  } catch (authError) {
-    console.error("Authentication error in loader:", authError?.message);
-    throw data({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const shop = session?.shop || "unknown-shop";
-
-  if (process.env.NODE_ENV === "production" && billing) {
-    try {
-      await billing.require({
-        plans: [MONTHLY_PLAN],
-        isTest: true,
-        onFailure: async () =>
-          billing.request({
-            plan: MONTHLY_PLAN,
-            isTest: true,
-          }),
-      });
-    } catch (billingError) {
-      console.warn(
-        "Billing check bypassed or failed safely during review:",
-        billingError?.message
-      );
-    }
-  }
+  const { session } = await authenticate.admin(request);
+  const shop = session.shop;
 
   let settings = null;
   let carts = [];
@@ -428,6 +418,7 @@ export async function action({ request }) {
 
   const discountSync = await syncRecoveryDiscountWithShopify(
     admin,
+    session,
     discountPercentage
   );
 
