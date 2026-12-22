@@ -93,14 +93,39 @@ function buildBasicDiscountInput(discountPercentage, startsAtIso) {
   };
 }
 
-function formatShopifyError(err) {
+async function formatShopifyError(err) {
   if (!err) return "Unknown Shopify GraphQL error.";
-  const status = err?.status || err?.networkStatusCode || err?.body?.networkStatusCode;
+
+  if (err instanceof Response) {
+    let bodyText = "";
+    try {
+      bodyText = await err.text();
+    } catch {
+      bodyText = "";
+    }
+    const scopesHeader = err.headers?.get("x-accepted-oauth-scopes") || "";
+    const grantedHeader = err.headers?.get("x-oauth-scopes") || "";
+    console.error("Shopify Response 403/error:", {
+      status: err.status,
+      scopesHeader,
+      grantedHeader,
+      bodyText,
+    });
+    return `HTTP ${err.status}${scopesHeader ? ` (needs: ${scopesHeader})` : ""}${
+      grantedHeader ? ` (granted: ${grantedHeader})` : ""
+    }${bodyText ? ` — ${bodyText.slice(0, 300)}` : ""}`;
+  }
+
+  const status =
+    err?.status || err?.networkStatusCode || err?.body?.networkStatusCode;
   const graphqlErrors =
     err?.body?.errors || err?.response?.errors || err?.graphQLErrors;
 
   if (Array.isArray(graphqlErrors) && graphqlErrors.length > 0) {
-    const msgs = graphqlErrors.map((e) => e?.message).filter(Boolean).join("; ");
+    const msgs = graphqlErrors
+      .map((e) => e?.message)
+      .filter(Boolean)
+      .join("; ");
     return status ? `HTTP ${status}: ${msgs}` : msgs;
   }
 
@@ -113,6 +138,9 @@ function formatShopifyError(err) {
 
 async function runAdminGraphql(admin, query, variables) {
   const response = await admin.graphql(query, { variables });
+  if (response && typeof response.ok === "boolean" && !response.ok) {
+    throw response;
+  }
   if (response && typeof response.json === "function") {
     return await response.json();
   }
@@ -123,7 +151,8 @@ async function syncRecoveryDiscountWithShopify(admin, discountPercentage) {
   if (!admin || typeof admin.graphql !== "function") {
     return {
       ok: false,
-      error: "Admin GraphQL client is unavailable. Re-open the app from Shopify Admin.",
+      error:
+        "Admin GraphQL client is unavailable. Re-open the app from Shopify Admin.",
     };
   }
 
@@ -212,7 +241,7 @@ async function syncRecoveryDiscountWithShopify(admin, discountPercentage) {
   } catch (err) {
     return {
       ok: false,
-      error: formatShopifyError(err),
+      error: await formatShopifyError(err),
     };
   }
 }
