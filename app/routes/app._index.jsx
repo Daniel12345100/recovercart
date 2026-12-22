@@ -1,5 +1,5 @@
 import { data, useLoaderData, useActionData, useSubmit, Form } from "react-router";
-import { authenticate, MONTHLY_PLAN } from "../shopify.server";
+import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import {
   Page,
@@ -109,14 +109,6 @@ async function formatShopifyError(err, session) {
     }
     const scopesHeader = err.headers?.get("x-accepted-oauth-scopes") || "";
     const grantedHeader = err.headers?.get("x-oauth-scopes") || "";
-    console.error("Shopify Response error:", {
-      status: err.status,
-      scopesHeader,
-      grantedHeader,
-      bodyText,
-      sessionScope: session?.scope,
-      isOnline: session?.isOnline,
-    });
     return `HTTP ${err.status}${scopesHeader ? ` (needs: ${scopesHeader})` : ""}${
       grantedHeader ? ` (granted: ${grantedHeader})` : ""
     }${bodyText ? ` — ${bodyText.slice(0, 300)}` : ""}${sessionInfo}`;
@@ -130,16 +122,6 @@ async function formatShopifyError(err, session) {
 
   const bodyErrors =
     err?.body?.errors || err?.response?.body?.errors || err?.graphQLErrors;
-
-  console.error("Shopify GraphQL exception:", {
-    name: err?.name,
-    message: err?.message,
-    status,
-    body: err?.body,
-    response: err?.response,
-    sessionScope: session?.scope,
-    isOnline: session?.isOnline,
-  });
 
   if (Array.isArray(bodyErrors) && bodyErrors.length > 0) {
     const msgs = bodyErrors
@@ -267,8 +249,17 @@ async function syncRecoveryDiscountWithShopify(admin, session, discountPercentag
 }
 
 export async function loader({ request }) {
-  const { session } = await authenticate.admin(request);
-  const shop = session.shop;
+  let session = null;
+
+  try {
+    const authResult = await authenticate.admin(request);
+    session = authResult.session;
+  } catch (authError) {
+    console.error("Authentication error in loader:", authError?.message);
+    throw data({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const shop = session?.shop || "unknown-shop";
 
   let settings = null;
   let carts = [];
