@@ -19,235 +19,6 @@ import {
 } from "@shopify/polaris";
 import { useState, useEffect } from "react";
 
-const RECOVERY_DISCOUNT_CODE = "RECOVERCART";
-
-const FIND_DISCOUNT_BY_CODE_QUERY = `#graphql
-  query FindDiscountByCode($query: String!) {
-    codeDiscountNodes(first: 10, query: $query) {
-      nodes {
-        id
-        codeDiscount {
-          ... on DiscountCodeBasic {
-            title
-            startsAt
-            codes(first: 5) {
-              nodes {
-                code
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-`;
-
-const CREATE_DISCOUNT_MUTATION = `#graphql
-  mutation CreateRecoveryDiscount($basicCodeDiscount: DiscountCodeBasicInput!) {
-    discountCodeBasicCreate(basicCodeDiscount: $basicCodeDiscount) {
-      codeDiscountNode {
-        id
-      }
-      userErrors {
-        field
-        code
-        message
-      }
-    }
-  }
-`;
-
-const UPDATE_DISCOUNT_MUTATION = `#graphql
-  mutation UpdateRecoveryDiscount($id: ID!, $basicCodeDiscount: DiscountCodeBasicInput!) {
-    discountCodeBasicUpdate(id: $id, basicCodeDiscount: $basicCodeDiscount) {
-      codeDiscountNode {
-        id
-      }
-      userErrors {
-        field
-        code
-        message
-      }
-    }
-  }
-`;
-
-function buildBasicDiscountInput(discountPercentage, startsAtIso) {
-  const safePercentage = Number.isFinite(discountPercentage)
-    ? Math.min(100, Math.max(1, discountPercentage))
-    : 10;
-
-  return {
-    title: `${RECOVERY_DISCOUNT_CODE} (${safePercentage}% Off)`,
-    code: RECOVERY_DISCOUNT_CODE,
-    startsAt: startsAtIso || new Date().toISOString(),
-    customerGets: {
-      value: {
-        percentage: safePercentage / 100,
-      },
-      items: {
-        all: true,
-      },
-    },
-    appliesOncePerCustomer: true,
-  };
-}
-
-async function formatShopifyError(err, session) {
-  if (!err) return "Unknown Shopify GraphQL error.";
-
-  const sessionInfo = session
-    ? ` [session: online=${session.isOnline}, scope=${session.scope || "none"}, expires=${session.expires || "n/a"}]`
-    : "";
-
-  if (err instanceof Response) {
-    let bodyText = "";
-    try {
-      bodyText = await err.text();
-    } catch {
-      bodyText = "";
-    }
-    const scopesHeader = err.headers?.get("x-accepted-oauth-scopes") || "";
-    const grantedHeader = err.headers?.get("x-oauth-scopes") || "";
-    return `HTTP ${err.status}${scopesHeader ? ` (needs: ${scopesHeader})` : ""}${
-      grantedHeader ? ` (granted: ${grantedHeader})` : ""
-    }${bodyText ? ` — ${bodyText.slice(0, 300)}` : ""}${sessionInfo}`;
-  }
-
-  const status =
-    err?.status ||
-    err?.response?.status ||
-    err?.body?.networkStatusCode ||
-    err?.networkStatusCode;
-
-  const bodyErrors =
-    err?.body?.errors || err?.response?.body?.errors || err?.graphQLErrors;
-
-  if (Array.isArray(bodyErrors) && bodyErrors.length > 0) {
-    const msgs = bodyErrors
-      .map((e) => e?.message || JSON.stringify(e))
-      .filter(Boolean)
-      .join("; ");
-    return `${status ? `HTTP ${status}: ` : ""}${msgs}${sessionInfo}`;
-  }
-
-  if (bodyErrors && typeof bodyErrors === "object") {
-    return `${status ? `HTTP ${status}: ` : ""}${JSON.stringify(bodyErrors).slice(0, 300)}${sessionInfo}`;
-  }
-
-  return `${status ? `HTTP ${status}: ` : ""}${err?.message || String(err)}${sessionInfo}`;
-}
-
-async function runAdminGraphql(admin, query, variables) {
-  const response = await admin.graphql(query, { variables });
-  if (response && typeof response.ok === "boolean" && !response.ok) {
-    throw response;
-  }
-  if (response && typeof response.json === "function") {
-    return await response.json();
-  }
-  return response;
-}
-
-async function syncRecoveryDiscountWithShopify(admin, session, discountPercentage) {
-  if (!admin || typeof admin.graphql !== "function") {
-    return {
-      ok: false,
-      error:
-        "Admin GraphQL client is unavailable. Re-open the app from Shopify Admin.",
-    };
-  }
-
-  try {
-    const lookupJson = await runAdminGraphql(admin, FIND_DISCOUNT_BY_CODE_QUERY, {
-      query: `code:${RECOVERY_DISCOUNT_CODE}`,
-    });
-
-    if (lookupJson?.errors?.length) {
-      return {
-        ok: false,
-        error: lookupJson.errors.map((e) => e.message).join("; "),
-      };
-    }
-
-    const nodes = lookupJson?.data?.codeDiscountNodes?.nodes || [];
-    const existingNode = nodes.find((node) => {
-      const codes = node?.codeDiscount?.codes?.nodes || [];
-      return codes.some(
-        (c) => String(c?.code || "").toUpperCase() === RECOVERY_DISCOUNT_CODE
-      );
-    });
-
-    if (existingNode?.id) {
-      const existingStartsAt =
-        existingNode.codeDiscount?.startsAt || new Date().toISOString();
-
-      const updateJson = await runAdminGraphql(admin, UPDATE_DISCOUNT_MUTATION, {
-        id: existingNode.id,
-        basicCodeDiscount: buildBasicDiscountInput(
-          discountPercentage,
-          existingStartsAt
-        ),
-      });
-
-      if (updateJson?.errors?.length) {
-        return {
-          ok: false,
-          error: updateJson.errors.map((e) => e.message).join("; "),
-        };
-      }
-
-      const updateUserErrors =
-        updateJson?.data?.discountCodeBasicUpdate?.userErrors || [];
-      if (updateUserErrors.length > 0) {
-        return {
-          ok: false,
-          error: updateUserErrors.map((e) => e.message).join("; "),
-        };
-      }
-
-      return { ok: true, action: "updated" };
-    }
-
-    const createJson = await runAdminGraphql(admin, CREATE_DISCOUNT_MUTATION, {
-      basicCodeDiscount: buildBasicDiscountInput(
-        discountPercentage,
-        new Date().toISOString()
-      ),
-    });
-
-    if (createJson?.errors?.length) {
-      return {
-        ok: false,
-        error: createJson.errors.map((e) => e.message).join("; "),
-      };
-    }
-
-    const createUserErrors =
-      createJson?.data?.discountCodeBasicCreate?.userErrors || [];
-    if (createUserErrors.length > 0) {
-      return {
-        ok: false,
-        error: createUserErrors.map((e) => e.message).join("; "),
-      };
-    }
-
-    if (!createJson?.data?.discountCodeBasicCreate?.codeDiscountNode?.id) {
-      return {
-        ok: false,
-        error: "Shopify did not return a created discount code record.",
-      };
-    }
-
-    return { ok: true, action: "created" };
-  } catch (err) {
-    return {
-      ok: false,
-      error: await formatShopifyError(err, session),
-    };
-  }
-}
-
 export async function loader({ request }) {
   let session = null;
 
@@ -321,9 +92,8 @@ export async function loader({ request }) {
     shop,
     settings: settings || {
       messageTemplate:
-        "Hi {{name}}, we noticed you left items in your cart at {{shop}}. Complete your order here with 10% off: {{url}}",
+        "Hi {{name}}, we noticed you left items in your cart at {{shop}}. Complete your order here: {{url}}",
       isEnabled: true,
-      discountPercentage: 10,
       enableAutomation: true,
     },
     carts: carts || [],
@@ -345,12 +115,10 @@ export async function loader({ request }) {
 
 export async function action({ request }) {
   let session = null;
-  let admin = null;
 
   try {
     const authResult = await authenticate.admin(request);
     session = authResult.session;
-    admin = authResult.admin;
   } catch (authError) {
     console.error("Authentication error in action:", authError?.message);
     return data({ error: "Unauthorized" }, { status: 401 });
@@ -398,28 +166,7 @@ export async function action({ request }) {
 
   const messageTemplate = String(formData.get("messageTemplate") || "");
   const isEnabled = formData.get("isEnabled") === "true";
-  const parsedPercentage = parseInt(
-    String(formData.get("discountPercentage") || "10"),
-    10
-  );
-  const discountPercentage = Number.isNaN(parsedPercentage)
-    ? 10
-    : Math.min(100, Math.max(1, parsedPercentage));
   const enableAutomation = formData.get("enableAutomation") === "true";
-
-  const discountSync = await syncRecoveryDiscountWithShopify(
-    admin,
-    session,
-    discountPercentage
-  );
-
-  if (!discountSync.ok) {
-    console.error("Discount sync failed:", discountSync.error);
-    return data({
-      success: false,
-      discountError: discountSync.error,
-    });
-  }
 
   try {
     if (prisma?.appSettings) {
@@ -428,14 +175,12 @@ export async function action({ request }) {
         update: {
           messageTemplate,
           isEnabled,
-          discountPercentage,
           enableAutomation,
         },
         create: {
           shop,
           messageTemplate,
           isEnabled,
-          discountPercentage,
           enableAutomation,
         },
       });
@@ -444,15 +189,11 @@ export async function action({ request }) {
     console.error("Failed to update app settings:", err?.message);
     return data({
       success: false,
-      discountError:
-        "Discount code synced with Shopify, but saving app settings to the database failed.",
+      saveError: "Saving app settings to the database failed.",
     });
   }
 
-  return data({
-    success: true,
-    discountAction: discountSync.action,
-  });
+  return data({ success: true });
 }
 
 export default function Index() {
@@ -463,7 +204,6 @@ export default function Index() {
   const [formState, setFormState] = useState({
     messageTemplate: settings?.messageTemplate || "",
     isEnabled: settings?.isEnabled ?? true,
-    discountPercentage: settings?.discountPercentage ?? 10,
     enableAutomation: settings?.enableAutomation ?? true,
   });
 
@@ -471,7 +211,6 @@ export default function Index() {
     setFormState({
       messageTemplate: settings?.messageTemplate || "",
       isEnabled: settings?.isEnabled ?? true,
-      discountPercentage: settings?.discountPercentage ?? 10,
       enableAutomation: settings?.enableAutomation ?? true,
     });
   }, [settings]);
@@ -480,10 +219,9 @@ export default function Index() {
     event.preventDefault();
     submit(
       {
-        ...formState,
+        messageTemplate: formState.messageTemplate,
         isEnabled: String(formState.isEnabled),
         enableAutomation: String(formState.enableAutomation),
-        discountPercentage: String(formState.discountPercentage),
         actionType: "saveSettings",
       },
       { method: "POST" }
@@ -515,10 +253,6 @@ export default function Index() {
     cartUrl = `https://${shop}`
   ) => {
     const cleanPhone = String(phone || "").replace(/\D/g, "");
-    const discountedUrl = cartUrl.includes("?")
-      ? `${cartUrl}&discount=${RECOVERY_DISCOUNT_CODE}`
-      : `${cartUrl}?discount=${RECOVERY_DISCOUNT_CODE}`;
-
     const rawMessage =
       formState.messageTemplate ||
       "Hi {{name}}, complete your order here: {{url}}";
@@ -526,8 +260,7 @@ export default function Index() {
     const formattedMessage = rawMessage
       .replaceAll("{{name}}", name || "Customer")
       .replaceAll("{{shop}}", shop || "Store")
-      .replaceAll("{{discount}}", String(formState.discountPercentage || 10))
-      .replaceAll("{{url}}", discountedUrl);
+      .replaceAll("{{url}}", cartUrl);
 
     return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(
       formattedMessage
@@ -577,21 +310,12 @@ export default function Index() {
       <BlockStack gap="500">
         {actionData?.success && (
           <Banner tone="success">
-            <Text as="p">
-              Settings saved and {RECOVERY_DISCOUNT_CODE} discount code{" "}
-              {actionData.discountAction === "updated"
-                ? "updated"
-                : "created"}{" "}
-              in Shopify!
-            </Text>
+            <Text as="p">Settings saved.</Text>
           </Banner>
         )}
-        {actionData?.discountError && (
+        {actionData?.saveError && (
           <Banner tone="critical">
-            <Text as="p">
-              Could not synchronize discount code with Shopify:{" "}
-              {actionData.discountError}
-            </Text>
+            <Text as="p">{actionData.saveError}</Text>
           </Banner>
         )}
         {actionData?.cartDeleted && (
@@ -659,7 +383,7 @@ export default function Index() {
               <Form onSubmit={handleSubmit}>
                 <BlockStack gap="400">
                   <Text variant="headingMd" as="h2">
-                    Message Template & Discount Rules
+                    Message Template & Automation
                   </Text>
 
                   <Checkbox
@@ -677,38 +401,19 @@ export default function Index() {
                       setFormState({ ...formState, messageTemplate: val })
                     }
                     multiline={3}
-                    helpText="Dynamic placeholders: {{name}}, {{shop}}, {{discount}}, {{url}}"
+                    helpText="Dynamic placeholders: {{name}}, {{shop}}, {{url}}"
                   />
 
                   <Divider />
 
-                  <Text variant="headingMd" as="h2">
-                    Smart Incentive Settings
-                  </Text>
-
-                  <InlineGrid columns={{ xs: 1, sm: 2 }} gap="400">
-                    <TextField
-                      label="Recovery Discount Percentage (%)"
-                      type="number"
-                      value={String(formState.discountPercentage)}
-                      onChange={(val) =>
-                        setFormState({
-                          ...formState,
-                          discountPercentage: parseInt(val || "0", 10),
-                        })
-                      }
-                      helpText="Discount code automatically pre-applies on checkout link."
-                    />
-
-                    <Checkbox
-                      label="Enable Automated Drip Reminders"
-                      checked={formState.enableAutomation}
-                      onChange={(val) =>
-                        setFormState({ ...formState, enableAutomation: val })
-                      }
-                      helpText="Automatically queues secondary reminders for unrecovered carts."
-                    />
-                  </InlineGrid>
+                  <Checkbox
+                    label="Enable Automated Drip Reminders"
+                    checked={formState.enableAutomation}
+                    onChange={(val) =>
+                      setFormState({ ...formState, enableAutomation: val })
+                    }
+                    helpText="Automatically queues secondary reminders for unrecovered carts."
+                  />
 
                   <InlineStack align="end" gap="300">
                     <Button onClick={handleAddSampleCart} variant="plain">
